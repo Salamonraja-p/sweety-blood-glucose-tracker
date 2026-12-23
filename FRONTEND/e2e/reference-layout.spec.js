@@ -1,0 +1,111 @@
+import { test, expect } from '@playwright/test';
+
+test('rate-limit countdown ends and enables login again', async ({ page }) => {
+  await page.route('**/api/auth/login', route => route.fulfill({ status: 429, headers: { 'Retry-After': '2', 'Access-Control-Expose-Headers': 'Retry-After' }, json: { error: 'Too many authentication attempts. Please try again later.', retryAfter: 2 } }));
+  await page.goto('/');
+  await expect(page.getByText('Sample readings')).toBeVisible();
+  await page.getByLabel('Email address').fill('test@example.com');
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
+  await expect(page.getByRole('timer')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Try again in/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Log in', exact: true })).toBeEnabled({ timeout: 5000 });
+  await expect(page.getByRole('timer')).toHaveCount(0);
+});
+
+test('authentication matches reference geometry and supports keyboard/password controls', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+  const story = await page.locator('.auth-story').boundingBox();
+  const form = await page.locator('.auth-card').boundingBox();
+  expect(story.width).toBe(720);
+  expect(form.width).toBe(448);
+  await page.getByLabel('Password', { exact: true }).fill('test-password');
+  await page.getByRole('button', { name: 'Show password' }).click();
+  await expect(page.getByLabel('Password', { exact: true })).toHaveAttribute('type', 'text');
+  await page.screenshot({ path: 'test-results/auth-desktop.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: 'test-results/auth-mobile.png', fullPage: true });
+});
+
+test('daily log, report navigation, filters and validation work in reference layouts', async ({ page }) => {
+  const runtimeErrors = [];
+  page.on('pageerror', error => runtimeErrors.push(error.message));
+  await page.addInitScript(() => localStorage.setItem('sweety_token', 'browser-test-fixture'));
+  const reads = [];
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/auth/me')) return route.fulfill({ json: { user: { name: 'Test User', email: 'test@example.com' } } });
+    const date = url.searchParams.get('date');
+    reads.push(date);
+    const readings = [{ id: 'fixture-reading', readingDate: `${date}T00:00:00.000Z`, slot: 'MORNING', value: 108 }];
+    return route.fulfill({ json: { total: 1, highest: 108, lowest: 108, average: 108, from: `${date}T00:00:00.000Z`, to: new Date(new Date(`${date}T00:00:00.000Z`).getTime() + 86400000).toISOString(), readings } });
+  });
+  await page.goto('/dashboard');
+  await expect(page.getByRole('heading', { name: 'Daily glucose log' })).toBeVisible();
+  await expect(page.locator('.slot-row')).toHaveCount(4);
+  await expect(page.getByText('1 of 4 slots logged')).toBeVisible();
+  const workspace = await page.locator('.workspace').boundingBox();
+  expect(workspace.width).toBe(1216);
+  const left = await page.locator('.left-column').boundingBox();
+  expect(Math.abs(left.width - (1216 - 24) * 7 / 12)).toBeLessThan(2);
+  await page.getByRole('button', { name: 'Save reading', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Please enter a glucose value.');
+  await page.getByLabel('Selected date').fill('2026-10-15');
+  await expect.poll(() => reads.includes('2026-10-15')).toBe(true);
+  await page.screenshot({ path: 'test-results/daily-desktop.png', fullPage: true });
+  await page.getByRole('link', { name: 'Reports', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Glucose reports' })).toBeVisible();
+  await expect(page.locator('.metrics.large .metric')).toHaveCount(4);
+  const downloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export Excel' }).click();
+  const workbook = await downloadPromise;
+  expect(workbook.suggestedFilename()).toBe('sweety-month-to-date-2026-10-15.xlsx');
+  const stream = await workbook.createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  const bytes = Buffer.concat(chunks);
+  expect(bytes.subarray(0, 2).toString()).toBe('PK');
+  expect(bytes.length).toBeGreaterThan(500);
+  await page.screenshot({ path: 'test-results/reports-desktop.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: 'test-results/reports-mobile.png', fullPage: true });
+  await page.getByRole('link', { name: 'Daily Log' }).click();
+  await expect(page.getByRole('heading', { name: 'Daily glucose log' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: 'test-results/daily-mobile.png', fullPage: true });
+  expect(runtimeErrors).toEqual([]);
+});
+
+test('history uses backend pagination and filters with card/table views', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('sweety_token', 'browser-test-fixture'));
+  const requests = [];
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/auth/me')) return route.fulfill({ json: { user: { name: 'Test User', email: 'test@example.com' } } });
+    requests.push(url.search);
+    const rows = Array.from({ length: 10 }, (_, i) => ({ id: `fixture-${i}`, readingDate: '2026-10-15T00:00:00Z', createdAt: '2026-10-15T09:00:00Z', slot: i % 2 ? 'AFTER_LUNCH' : 'MORNING', value: 100 + i }));
+    const filtered = url.searchParams.get('slot') ? rows.filter(row => row.slot === url.searchParams.get('slot')) : rows;
+    const currentPage = Number(url.searchParams.get('page') || 1); const limit = Number(url.searchParams.get('limit') || 8);
+    return route.fulfill({ json: { readings: filtered.slice((currentPage - 1) * limit, currentPage * limit), pagination: { total: filtered.length, page: currentPage, limit, pages: Math.ceil(filtered.length / limit) } } });
+  });
+  await page.goto('/readings');
+  await expect(page.getByRole('heading', { name: 'Reading history' })).toBeVisible();
+  await expect(page.locator('.history-card')).toHaveCount(8);
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await expect(page.locator('.history-card')).toHaveCount(2);
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
+  await expect(page.getByRole('table')).toBeVisible();
+  await page.getByLabel('From date').fill('2026-10-01');
+  await page.getByLabel('To date').fill('2026-10-15');
+  await page.getByLabel('Time slot', { exact: true }).selectOption('AFTER_LUNCH');
+  await page.getByRole('button', { name: 'Apply filters' }).click();
+  await expect.poll(() => requests.some(query => query.includes('from=2026-10-01') && query.includes('to=2026-10-15') && query.includes('slot=AFTER_LUNCH') && query.includes('page=1'))).toBe(true);
+  await expect(page.locator('tbody tr')).toHaveCount(5);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: 'test-results/history-mobile.png', fullPage: true });
+});

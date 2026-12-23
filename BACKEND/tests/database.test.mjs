@@ -1,0 +1,66 @@
+import { createRequire } from 'node:module';
+import { it, expect } from 'vitest';
+import request from 'supertest';
+const require = createRequire(import.meta.url);
+require('dotenv').config({ quiet: true });
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const { randomUUID } = require('node:crypto');
+
+it.skipIf(process.env.RUN_DATABASE_TESTS !== '1')('real PostgreSQL registration, hashing, ownership, CRUD, pagination and report calculations (rolled back)', async () => {
+  const realPrisma = require('../src/config/prisma');
+  let transaction;
+  const modulePath = require.resolve('../src/config/prisma');
+  const original = require.cache[modulePath].exports;
+  require.cache[modulePath].exports = new Proxy({}, { get: (_target, key) => { const value = transaction[key]; return typeof value === 'function' ? value.bind(transaction) : value; } });
+  const app = require('../src/app');
+  const email = `integration-${randomUUID()}@example.test`;
+  const rollback = new Error('ROLLBACK_ONLY_TEST_DATA');
+  try {
+    await expect(realPrisma.$transaction(async tx => {
+      transaction = tx;
+      const password = 'IntegrationOnly123!';
+      const registration = await request(app).post('/api/auth/register').send({ name: 'Integration User', email, password });
+      expect(registration.status).toBe(201);
+      expect(registration.body.user.password).toBeUndefined();
+      const stored = await tx.user.findUnique({ where: { email } });
+      expect(stored.password).not.toBe(password);
+      expect(await bcrypt.compare(password, stored.password)).toBe(true);
+      expect((await request(app).post('/api/auth/register').send({ name: 'Integration User', email, password })).status).toBe(409);
+      const login = await request(app).post('/api/auth/login').send({ email, password });
+      expect(login.status).toBe(200);
+      expect((await request(app).post('/api/auth/login').send({ email, password: 'wrong' })).status).toBe(401);
+      expect((await request(app).get('/api/readings')).status).toBe(401);
+      const token = login.body.token;
+      const call = (method, path, body, authToken = token) => request(app)[method](path).set('Authorization', `Bearer ${authToken}`).send(body);
+      const input = { readingDate: '2026-10-15', slot: 'MORNING', value: 100 };
+      for (const value of [null, '', 39, 601, 100.5]) expect((await call('post', '/api/readings', { ...input, value })).status).toBe(400);
+      expect((await call('post', '/api/readings', { ...input, readingDate: '2999-01-01' })).status).toBe(400);
+      const first = await call('post', '/api/readings', { ...input, userId: randomUUID() });
+      expect(first.status).toBe(201); expect(first.body.reading.userId).toBe(stored.id);
+      const id = first.body.reading.id;
+      expect((await call('post', '/api/readings', input)).status).toBe(409);
+      for (const [slot, value] of [['AFTER_BREAKFAST', 110], ['AFTER_LUNCH', 120], ['AFTER_DINNER', 130]]) expect((await call('post', '/api/readings', { ...input, slot, value })).status).toBe(201);
+      expect((await call('post', '/api/readings', input)).body.error).toBe('You can add only 4 readings per day.');
+      const unchanged = await call('put', `/api/readings/${id}`, input); expect(unchanged.status).toBe(200);
+      const report = await call('get', '/api/reports/daily?date=2026-10-15');
+      expect(report.body).toMatchObject({ total: 4, highest: 130, lowest: 100, average: 115 });
+      expect((await call('get', '/api/reports/month-to-date?date=2026-10-15')).body.total).toBe(4);
+      expect((await call('get', '/api/reports/previous-month?date=2026-10-15')).body).toMatchObject({ total: 0, average: null });
+      const filtered = await call('get', '/api/readings?page=2&limit=2&from=2026-10-15&to=2026-10-15');
+      expect(filtered.body.readings).toHaveLength(2); expect(filtered.body.pagination).toMatchObject({ total: 4, pages: 2, page: 2 });
+      expect((await call('get', '/api/readings?slot=AFTER_LUNCH')).body.readings).toHaveLength(1);
+      const other = await tx.user.create({ data: { name: 'Isolation User', email: `other-${email}`, password: stored.password } });
+      const otherToken = jwt.sign({ id: other.id }, process.env.JWT_SECRET, { expiresIn: '5m' });
+      expect((await call('get', '/api/readings', undefined, otherToken)).body.readings).toEqual([]);
+      for (const method of ['get', 'put', 'delete']) expect((await call(method, `/api/readings/${id}`, method === 'put' ? input : undefined, otherToken)).status).toBe(404);
+      expect((await call('get', '/api/reports/daily?date=2026-10-15', undefined, otherToken)).body.total).toBe(0);
+      expect((await call('put', `/api/readings/${id}`, { ...input, readingDate: '2026-10-14', slot: 'AFTER_LUNCH', value: 125 })).status).toBe(200);
+      expect((await call('get', `/api/readings/${id}`)).body.reading.value).toBe(125);
+      expect((await call('delete', `/api/readings/${id}`)).status).toBe(204);
+      expect((await call('get', `/api/readings/${id}`)).status).toBe(404);
+      throw rollback;
+    }, { timeout: 45000 })).rejects.toBe(rollback);
+    expect(await realPrisma.user.findUnique({ where: { email } })).toBeNull();
+  } finally { require.cache[modulePath].exports = original; await realPrisma.$disconnect(); }
+}, 60000);

@@ -1,0 +1,10 @@
+const router = require('express').Router();
+const auth = require('../middleware/auth');
+const readings = require('../services/readings');
+router.use(auth);
+router.get('/', async (req, res, next) => { try { res.json(await readings.list(req.user.id, req.query)); } catch (error) { next(error); } });
+router.get('/:id', async (req, res, next) => { try { res.json({ reading: await readings.get(req.user.id, req.params.id) }); } catch (error) { next(error); } });
+router.post('/', async (req, res, next) => { try { res.status(201).json({ reading: await readings.save(req.user.id, req.body) }); } catch (error) { next(error); } });
+router.put('/:id', async (req, res, next) => { try { res.json({ reading: await readings.save(req.user.id, req.body, req.params.id) }); } catch (error) { next(error); } });
+router.delete('/:id', async (req, res, next) => { try { await readings.remove(req.user.id, req.params.id); res.status(204).end(); } catch (error) { next(error); } });
+module.exports = router;
